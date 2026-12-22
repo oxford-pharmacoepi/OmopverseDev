@@ -8,20 +8,20 @@
 #' warning.
 #'
 #' Missing sections are drafted, while existing sections are modified only to
-#' add missing important details or correct factual errors. Parameters already
-#' covered by `@inheritParams`, `@inherit`, or `@inheritDotParams` are skipped
-#' on the inheriting function; when their origin can be identified in the same
-#' package, those shared `@param` definitions are reviewed and updated at the
-#' origin instead. Existing `@return` / `@returns` tags are preserved as-is.
+#' add missing important details, correct factual errors, or simplify heavy
+#' technical jargon. Parameters already covered by `@inheritParams`, `@inherit`,
+#' or `@inheritDotParams` are skipped on the inheriting function; when their
+#' origin can be identified in the same package, those shared `@param`
+#' definitions are reviewed and updated at the origin instead. Existing
+#' `@return` and `@returns` tags are preserved as-is.
 #'
 #' @param chat An `ellmer::Chat` object provided by the user.
-#' @param pkgPath Path to the root of the R package. Defaults to `"."`.
-#' @param functions Optional character vector of exported function names to
-#'   process. If `NULL` (default), all exported functions in the package are
-#'   processed.
-#' @param sections Character vector of documentation sections to draft or edit.
-#'   Any subset of `c("title", "description", "arguments", "return")`.
-#' @return Invisibly returns a named list keyed by `"file.R::function_name"`,
+#' @param pkgPath Path to the root of the R package.
+#' @param functions Names of exported functions to process, or `NULL` to
+#'   process all exported functions in the package.
+#' @param sections Documentation sections to draft or edit: any subset of
+#'   `c("title", "description", "arguments", "return")`.
+#' @returns Invisibly returns a named list keyed by `"file.R::function_name"`,
 #'   where each element contains the drafted or edited text per section.
 #' @export
 draftFunctionDocumentation <- function(
@@ -339,7 +339,7 @@ draftFunctionDocumentation <- function(
 #' function titles.
 #'
 #' @inheritParams draftFunctionDocumentation
-#' @return Invisibly returns a named list of drafted or edited titles.
+#' @returns Invisibly returns a named list of drafted or edited titles.
 #' @export
 draftFunctionTitles <- function(chat, pkgPath = ".", functions = NULL) {
   draftFunctionDocumentation(
@@ -357,7 +357,7 @@ draftFunctionTitles <- function(chat, pkgPath = ".", functions = NULL) {
 #' `@description` blocks.
 #'
 #' @inheritParams draftFunctionDocumentation
-#' @return Invisibly returns a named list of drafted or edited descriptions.
+#' @returns Invisibly returns a named list of drafted or edited descriptions.
 #' @export
 draftFunctionDescriptions <- function(chat, pkgPath = ".", functions = NULL) {
   draftFunctionDocumentation(
@@ -375,7 +375,7 @@ draftFunctionDescriptions <- function(chat, pkgPath = ".", functions = NULL) {
 #' `@param` tags (and any identifiable in-package `@inheritParams` origins).
 #'
 #' @inheritParams draftFunctionDocumentation
-#' @return Invisibly returns a named list of drafted or edited arguments.
+#' @returns Invisibly returns a named list of drafted or edited arguments.
 #' @export
 draftFunctionArguments <- function(chat, pkgPath = ".", functions = NULL) {
   draftFunctionDocumentation(
@@ -393,7 +393,7 @@ draftFunctionArguments <- function(chat, pkgPath = ".", functions = NULL) {
 #' `@return` / `@returns` tags.
 #'
 #' @inheritParams draftFunctionDocumentation
-#' @return Invisibly returns a named list of drafted or edited return sections.
+#' @returns Invisibly returns a named list of drafted or edited return sections.
 #' @export
 draftFunctionReturn <- function(chat, pkgPath = ".", functions = NULL) {
   draftFunctionDocumentation(
@@ -558,7 +558,7 @@ resolve_inherited_params <- function(blk, all_blocks, alias_map) {
     return(list(inherited_params = character(), origins = list()))
   }
 
-  # Helper to recursively find where each parameter originates in-package
+  # Recursively find where each parameter originates in-package
   find_origin_params <- function(source_name, visited = character()) {
     if (source_name %in% visited) {
       return(list())
@@ -596,8 +596,7 @@ resolve_inherited_params <- function(blk, all_blocks, alias_map) {
       idx <- alias_map[[sp$source]]
       if (!is.null(idx)) {
         ob <- all_blocks[[idx]]
-        shared <- unique(c(ob$param_names, ob$formals))
-        shared <- setdiff(shared, "...")
+        shared <- setdiff(unique(c(ob$param_names, ob$formals)), "...")
         if (length(shared) > 0L) {
           id_key <- as.character(idx)
           origins[[id_key]] <- unique(c(origins[[id_key]], shared))
@@ -674,7 +673,6 @@ extract_block_state <- function(
   if ("arguments" %in% sections) {
     documented_names <- character()
     for (pe in param_entries) {
-      # Keep existing @param if it overlaps formals or only_params (or if non-fn doc block)
       keep <- if (!is.null(only_params)) {
         any(pe$names %in% only_params)
       } else if (length(formals_names) > 0L) {
@@ -725,11 +723,15 @@ extract_block_state <- function(
 }
 
 build_doc_schema <- function(req_sections) {
+  needs_edit_desc <- paste(
+    "TRUE if drafted, or if existing text needed edits for factual accuracy,",
+    "missing important details, or simplifying heavy technical jargon;",
+    "FALSE otherwise."
+  )
+
   make_text_obj <- function(desc_hint) {
     ellmer::type_object(
-      needs_edit = ellmer::type_boolean(
-        "TRUE if drafted or edited for factual accuracy/missing details; FALSE otherwise."
-      ),
+      needs_edit = ellmer::type_boolean(needs_edit_desc),
       reason = ellmer::type_string(
         "Brief one-sentence note explaining why an edit was or was not made."
       ),
@@ -745,7 +747,7 @@ build_doc_schema <- function(req_sections) {
   }
   if ("description" %in% req_sections) {
     fields$description <- make_text_obj(
-      "Plain roxygen2 description text only (paragraphs separated by a blank line). Empty string if needs_edit is FALSE."
+      "Plain, jargon-free roxygen2 description text only (paragraphs separated by a blank line). Empty string if needs_edit is FALSE."
     )
   }
   if ("arguments" %in% req_sections) {
@@ -755,21 +757,23 @@ build_doc_schema <- function(req_sections) {
         name = ellmer::type_string(
           "Exact parameter name as listed in the prompt (including grouped names like 'x,y')."
         ),
-        needs_edit = ellmer::type_boolean(
-          "TRUE if drafted or edited for factual accuracy/missing details; FALSE otherwise."
-        ),
+        needs_edit = ellmer::type_boolean(needs_edit_desc),
         reason = ellmer::type_string(
           "Brief one-sentence note explaining why an edit was or was not made."
         ),
         description = ellmer::type_string(
-          "Plain roxygen2 parameter description text only (no @param or parameter name prefix). Empty string if needs_edit is FALSE."
+          paste(
+            "Plain, readable roxygen2 parameter description (no @param or parameter name prefix).",
+            "Do not state default values and avoid type jargon (e.g. use '`TRUE` or `FALSE`' instead of 'Logical scalar').",
+            "Empty string if needs_edit is FALSE."
+          )
         )
       )
     )
   }
   if ("return" %in% req_sections) {
     fields$return <- make_text_obj(
-      "Plain roxygen2 return value description only (no @return or @returns prefix). Empty string if needs_edit is FALSE."
+      "Plain, jargon-free roxygen2 return value description only (no @return or @returns prefix). Empty string if needs_edit is FALSE."
     )
   }
 
@@ -779,10 +783,14 @@ build_doc_schema <- function(req_sections) {
 build_system_prompt <- function(req_sections) {
   rules <- c(
     "You are an expert R package developer writing and reviewing roxygen2 documentation.",
-    "Use British English, present tense, and concise, factual, jargon-free phrasing.",
+    "Use British English, present tense, and concise, factual, plain, readable language.",
     "Use roxygen2 markdown syntax (backticks like `subject_id`), NOT \\code{...}.",
     "Do NOT include `#'`, `@tags`, or markdown code fences in any text field.",
-    "For ANY section that already has existing text: preserve its wording, style, and structure; ONLY edit to add missing important details or correct factual errors. Do NOT rewrite accurate text; set `needs_edit` to FALSE."
+    paste(
+      "For ANY section that already has existing text: preserve its wording, style, and structure;",
+      "ONLY edit to add missing important details, correct factual errors, or replace heavy technical jargon with plain, readable language.",
+      "Do NOT rewrite text that is already accurate, complete, and easy to read; set `needs_edit` to FALSE."
+    )
   )
 
   if ("title" %in% req_sections) {
@@ -800,13 +808,19 @@ build_system_prompt <- function(req_sections) {
   if ("arguments" %in% req_sections) {
     rules <- c(
       rules,
-      "Arguments: state expected type/structure, default behaviour if relevant, and effect on the function. Only return entries for the exact parameter names requested."
+      paste(
+        "Arguments: explain clearly what the user should pass and how it affects the function.",
+        "Do NOT state what the argument defaults to (for example, do not write 'Defaults to ...' or 'By default, ...').",
+        "Avoid technical type jargon and write in plain, readable language (for example, write '`TRUE` or `FALSE`' instead of 'Logical scalar', 'A column name' instead of 'Character scalar of length 1', or 'A vector of numbers' instead of 'Numeric vector').",
+        "For existing arguments, replace type jargon with plain language and remove unnecessary stated defaults where appropriate.",
+        "Only return entries for the exact parameter names requested."
+      )
     )
   }
   if ("return" %in% req_sections) {
     rules <- c(
       rules,
-      "Return: clearly describe the returned object's class, structure, invisibility (if invisible), and key side effects if any."
+      "Return: clearly describe what the function returns in plain language (its structure, invisibility if invisible, and key side effects if any)."
     )
   }
 
@@ -894,7 +908,6 @@ build_user_prompt <- function(
       paste0("Function code:\n```r\n", get_fn_source(blk$fn_obj), "\n```")
     )
   } else if (length(inherited_by) > 0L) {
-    # Non-function shared doc block: include referencing function code as context
     ref_code <- character()
     for (b in all_blocks) {
       if (b$key %in% inherited_by && b$is_fn) {
@@ -1305,7 +1318,7 @@ find_return_insert_pos <- function(rox_lines) {
 
 extract_tagged_text <- function(block_lines, tag_pattern) {
   stripped <- trimws(
-    sub(paste0("^\\s*#'\\s*(", tag_pattern, "\\b\\s*)?"), "", block_lines)
+    sub(paste0("^\\s*#'\\s*(", tag_pattern, "(?:\\s+|$))?"), "", block_lines)
   )
   first <- which(nzchar(stripped))[1L]
   if (is.na(first)) {
@@ -1325,7 +1338,7 @@ sanitize_text <- function(text, single_line = FALSE) {
   lns <- sub("^\\s*#'\\s?", "", strsplit(text, "\n", fixed = TRUE)[[1L]])
   cleaned <- trimws(paste(lns, collapse = "\n"))
   cleaned <- trimws(
-    sub("^@(title|description|returns?|param\\s+\\S+)\\b\\s*", "", cleaned)
+    sub("^@(title|description|returns?|param\\s+\\S+)(?:\\s+|$)", "", cleaned)
   )
   if (!nzchar(cleaned) || grepl("(^|\\n)\\s*@[A-Za-z]+", cleaned)) {
     return(NULL)
