@@ -8,11 +8,12 @@
 #' warning.
 #'
 #' Missing sections are drafted, while existing sections are modified only to
-#' add missing important details, correct factual errors, or simplify heavy
-#' technical jargon. Parameters already covered by `@inheritParams`, `@inherit`,
-#' or `@inheritDotParams` are skipped on the inheriting function; when their
-#' origin can be identified in the same package, those shared `@param`
-#' definitions are reviewed and updated at the origin instead. Existing
+#' add missing important details, correct factual errors, simplify heavy
+#' technical jargon, or apply required formatting rules (such as logical
+#' argument phrasing). Parameters already covered by `@inheritParams`,
+#' `@inherit`, or `@inheritDotParams` are skipped on the inheriting function;
+#' when their origin can be identified in the same package, those shared
+#' `@param` definitions are reviewed and updated at the origin instead. Existing
 #' `@return` and `@returns` tags are preserved as-is.
 #'
 #' @param chat An `ellmer::Chat` object provided by the user.
@@ -412,11 +413,20 @@ scan_package_blocks <- function(pkgPath, r_dir) {
   blocks_out <- list()
   file_lines <- list()
 
+  pkg_env <- tryCatch(
+    roxygen2::env_package(pkgPath),
+    error = function(e) NULL
+  )
+
   for (file_path in r_files) {
     lines <- readLines(file_path, warn = FALSE, encoding = "UTF-8")
     file_lines[[file_path]] <- lines
     parsed <- tryCatch(
-      roxygen2::parse_file(file_path),
+      if (!is.null(pkg_env)) {
+        roxygen2::parse_file(file_path, env = pkg_env)
+      } else {
+        roxygen2::parse_file(file_path)
+      },
       error = function(e) {
         msg <- conditionMessage(e)
         cli::cli_warn("Could not parse {.file {basename(file_path)}}: {msg}")
@@ -725,7 +735,8 @@ extract_block_state <- function(
 build_doc_schema <- function(req_sections) {
   needs_edit_desc <- paste(
     "TRUE if drafted, or if existing text needed edits for factual accuracy,",
-    "missing important details, or simplifying heavy technical jargon;",
+    "missing important details, simplifying heavy technical jargon, or",
+    "applying required formatting rules (such as logical argument phrasing);",
     "FALSE otherwise."
   )
 
@@ -764,7 +775,8 @@ build_doc_schema <- function(req_sections) {
         description = ellmer::type_string(
           paste(
             "Plain, readable roxygen2 parameter description (no @param or parameter name prefix).",
-            "Do not state default values and avoid type jargon (e.g. use '`TRUE` or `FALSE`' instead of 'Logical scalar').",
+            "Do not state default values and avoid type jargon.",
+            "For single logical inputs, always start with '`TRUE` or `FALSE`. If `TRUE`, ... If `FALSE`, ...' (if `NULL` is also allowed, explain it at the end of the `If FALSE` sentence, e.g. '; if `NULL`, ...').",
             "Empty string if needs_edit is FALSE."
           )
         )
@@ -788,8 +800,9 @@ build_system_prompt <- function(req_sections) {
     "Do NOT include `#'`, `@tags`, or markdown code fences in any text field.",
     paste(
       "For ANY section that already has existing text: preserve its wording, style, and structure;",
-      "ONLY edit to add missing important details, correct factual errors, or replace heavy technical jargon with plain, readable language.",
-      "Do NOT rewrite text that is already accurate, complete, and easy to read; set `needs_edit` to FALSE."
+      "ONLY edit to add missing important details, correct factual errors, replace heavy technical jargon with plain, readable language,",
+      "or enforce required formatting rules (such as the logical argument phrasing).",
+      "Do NOT rewrite text that is already accurate, complete, easy to read, and follows these rules; set `needs_edit` to FALSE."
     )
   )
 
@@ -811,8 +824,10 @@ build_system_prompt <- function(req_sections) {
       paste(
         "Arguments: explain clearly what the user should pass and how it affects the function.",
         "Do NOT state what the argument defaults to (for example, do not write 'Defaults to ...' or 'By default, ...').",
-        "Avoid technical type jargon and write in plain, readable language (for example, write '`TRUE` or `FALSE`' instead of 'Logical scalar', 'A column name' instead of 'Character scalar of length 1', or 'A vector of numbers' instead of 'Numeric vector').",
-        "For existing arguments, replace type jargon with plain language and remove unnecessary stated defaults where appropriate.",
+        "Avoid technical type jargon and write in plain, readable language (for example, write 'A column name' instead of 'Character scalar of length 1', or 'A vector of numbers' instead of 'Numeric vector').",
+        "For arguments expecting a single logical input, always start with '`TRUE` or `FALSE`. If `TRUE`, ... If `FALSE`, ...' explaining what happens in each case.",
+        "If `NULL` is also allowed, explain what `NULL` does at the end of the `If FALSE` sentence (for example, 'If `FALSE`, ...; if `NULL`, ...').",
+        "For existing arguments, replace type jargon with plain language, remove unnecessary stated defaults, and reformat logical arguments to follow the '`TRUE` or `FALSE`. If `TRUE`, ... If `FALSE`, ...' opening (noting `NULL` at the end of the `If FALSE` sentence if accepted).",
         "Only return entries for the exact parameter names requested."
       )
     )
