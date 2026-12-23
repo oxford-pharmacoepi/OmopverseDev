@@ -12,15 +12,12 @@ draftFunctionDescriptions(chat, pkgPath = ".", functions = NULL)
 \arguments{
 \item{chat}{An \code{ellmer::Chat} object provided by the user.}
 
-\item{pkgPath}{Path to the root of the R package. Defaults to \code{"."}.}
+\item{pkgPath}{Path to the root of the R package.}
 
-\item{functions}{Optional character vector of exported function names to
-process. If \code{NULL} (default), all exported functions in the package are
-processed.}
+\item{functions}{Names of exported functions to process, or \code{NULL} to
+process all exported functions in the package.}
 }
 \value{
-Invisibly returns a named list of drafted or edited descriptions.
-
 Invisibly returns a named list of drafted or edited descriptions.
 }
 \description{

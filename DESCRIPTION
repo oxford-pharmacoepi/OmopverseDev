@@ -11,7 +11,8 @@ Roxygen: list(markdown = TRUE)
 Imports: 
     ellmer,
     roxygen2,
-    cli
+    cli,
+    rlang
 Suggests: 
     testthat (>= 3.0.0)
 Config/testthat/edition: 3

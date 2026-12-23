@@ -8,21 +8,21 @@
 #' warning.
 #'
 #' Missing sections are drafted, while existing sections are modified only to
-#' add missing important details, correct factual errors, simplify heavy
-#' technical jargon, or apply required formatting rules (such as logical
-#' argument phrasing). Parameters already covered by `@inheritParams`,
-#' `@inherit`, or `@inheritDotParams` are skipped on the inheriting function;
-#' when their origin can be identified in the same package, those shared
-#' `@param` definitions are reviewed and updated at the origin instead. Existing
-#' `@return` and `@returns` tags are preserved as-is.
+#' add missing important details or correct factual errors. Parameters already
+#' covered by `@inheritParams`, `@inherit`, or `@inheritDotParams` are skipped
+#' on the inheriting function; when their origin can be identified in the same
+#' package, those shared `@param` definitions are reviewed and updated at the
+#' origin instead. Existing `@param` entries containing inline R code
+#' (`` `r ...` ``) and existing `@return` / `@returns` tags are preserved as-is.
 #'
 #' @param chat An `ellmer::Chat` object provided by the user.
-#' @param pkgPath Path to the root of the R package.
-#' @param functions Names of exported functions to process, or `NULL` to
-#'   process all exported functions in the package.
-#' @param sections Documentation sections to draft or edit: any subset of
-#'   `c("title", "description", "arguments", "return")`.
-#' @returns Invisibly returns a named list keyed by `"file.R::function_name"`,
+#' @param pkgPath Path to the root of the R package. Defaults to `"."`.
+#' @param functions Optional character vector of exported function names to
+#'   process. If `NULL` (default), all exported functions in the package are
+#'   processed.
+#' @param sections Character vector of documentation sections to draft or edit.
+#'   Any subset of `c("title", "description", "arguments", "return")`.
+#' @return Invisibly returns a named list keyed by `"file.R::function_name"`,
 #'   where each element contains the drafted or edited text per section.
 #' @export
 draftFunctionDocumentation <- function(
@@ -31,6 +31,257 @@ draftFunctionDocumentation <- function(
     functions = NULL,
     sections = c("title", "description", "arguments", "return")
 ) {
+  validated <- validate_doc_inputs(chat, pkgPath, functions, sections)
+  sections <- validated$sections
+  r_dir <- validated$r_dir
+
+  if (!is.null(functions) && length(functions) == 0L) {
+    cli::cli_alert_info("{.arg functions} is empty; no files changed.")
+    return(invisible(list()))
+  }
+
+  # --- Pass 1: Scan all R/ files and build target plan -----------------------
+
+  scan <- scan_package_blocks(pkgPath, r_dir)
+  all_blocks <- scan$blocks
+  file_lines <- scan$file_lines
+
+  if (length(all_blocks) == 0L) {
+    cli::cli_alert_info("No parseable R files found in {.path {r_dir}}.")
+    return(invisible(list()))
+  }
+
+  alias_map <- build_alias_map(all_blocks)
+  planned <- build_target_plan(all_blocks, functions, sections, alias_map)
+  target_plan <- planned$plan
+  inherited_info <- planned$inherited_info
+
+  n_total <- length(target_plan)
+  if (n_total == 0L) {
+    cli::cli_alert_info(
+      "No matching exported functions with roxygen blocks found."
+    )
+    cli::cli_alert_info("No files changed.")
+    return(invisible(list()))
+  }
+
+  # Group targets by file, ordered bottom-to-top so line indices stay valid
+  plan_list <- unname(target_plan)
+  plan_files <- vapply(
+    plan_list,
+    function(p) all_blocks[[p$idx]]$file_path,
+    character(1)
+  )
+  unique_files <- unique(plan_files)
+
+  # --- Pass 2: Draft or edit sections with cli progress bar ------------------
+
+  results <- list()
+  changed_files <- character()
+  n_updated <- 0L
+  n_skipped <- 0L
+  n_failed <- 0L
+  done <- 0L
+
+  pb_id <- cli::cli_progress_bar(
+    name = "Drafting documentation",
+    total = n_total,
+    format = paste(
+      "{cli::pb_spin} [{cli::pb_current}/{cli::pb_total}]",
+      "{cli::pb_bar} {cli::pb_percent} | {cli::pb_status} {cli::pb_eta_str}"
+    ),
+    clear = TRUE
+  )
+
+  for (file_path in unique_files) {
+    lines <- file_lines[[file_path]]
+    file_plans <- plan_list[plan_files == file_path]
+    file_lines_order <- vapply(
+      file_plans,
+      function(p) all_blocks[[p$idx]]$fn_line,
+      integer(1)
+    )
+    file_plans <- file_plans[order(file_lines_order, decreasing = TRUE)]
+    file_changed <- FALSE
+
+    for (tp in file_plans) {
+      done <- done + 1L
+      blk <- all_blocks[[tp$idx]]
+      key <- blk$key
+
+      cli::cli_progress_update(
+        id = pb_id,
+        set = done - 1L,
+        status = key,
+        force = TRUE
+      )
+
+      rox_range <- get_rox_range(lines, blk$fn_line)
+      if (is.null(rox_range)) {
+        n_skipped <- n_skipped + 1L
+        cli::cli_warn("Skipping {.code {key}} (no roxygen block).")
+        next
+      }
+      rox_lines <- lines[rox_range]
+
+      inh <- inherited_info[[as.character(tp$idx)]]
+      inherited_params <- inh$inherited_params %||% character()
+
+      state <- extract_block_state(
+        rox_lines = rox_lines,
+        formals_names = blk$formals,
+        sections = tp$sections,
+        inherited_params = inherited_params,
+        only_params = tp$only_params
+      )
+
+      for (pp in state$preserved_params) {
+        cli::cli_alert_info(
+          "Preserved @param {.code {pp}} in {.code {key}} (contains inline R code)."
+        )
+      }
+
+      req_sections <- state$active_sections
+      if (length(req_sections) == 0L) {
+        n_skipped <- n_skipped + 1L
+        cli::cli_alert_info(
+          "Skipped {.code {key}} (all parameters inherited/preserved or no applicable sections)."
+        )
+        next
+      }
+
+      res <- query_doc_llm(
+        chat = chat,
+        blk = blk,
+        state = state,
+        req_sections = req_sections,
+        inherited_params = inherited_params,
+        inherited_by = tp$inherited_by,
+        all_blocks = all_blocks
+      )
+      if (is.null(res)) {
+        n_failed <- n_failed + 1L
+        next
+      }
+
+      # Validate and apply edits intra-block (return -> arguments -> description -> title)
+      applied <- apply_section_updates(
+        rox_lines = rox_lines,
+        res = res,
+        state = state,
+        req_sections = req_sections,
+        formals_names = blk$formals,
+        key = key
+      )
+
+      if (applied$n_errors > 0L && length(applied$changes) == 0L) {
+        n_failed <- n_failed + 1L
+        next
+      }
+
+      if (length(applied$changes) == 0L) {
+        n_skipped <- n_skipped + 1L
+        cli::cli_alert_info("Skipped {.code {key}} (no edits needed).")
+        next
+      }
+
+      lines <- splice_range(lines, rox_range, applied$rox_lines)
+      results[[key]] <- applied$changes
+      n_updated <- n_updated + 1L
+      file_changed <- TRUE
+
+      summary_parts <- paste(names(applied$changes), collapse = ", ")
+      cli::cli_alert_success("Updated {.code {key}} ({summary_parts}).")
+    }
+
+    if (file_changed) {
+      writeLines(lines, file_path)
+      changed_files <- c(changed_files, basename(file_path))
+    }
+  }
+
+  cli::cli_progress_update(id = pb_id, set = n_total, force = TRUE)
+  cli::cli_progress_done(id = pb_id)
+
+  report_doc_summary(n_updated, n_skipped, n_failed, changed_files)
+  invisible(results)
+}
+
+#' Draft or edit roxygen2 titles for exported package functions
+#'
+#' @description
+#' Convenience wrapper around [draftFunctionDocumentation()] targeting only
+#' function titles.
+#'
+#' @inheritParams draftFunctionDocumentation
+#' @inherit draftFunctionDocumentation return
+#' @export
+draftFunctionTitles <- function(chat, pkgPath = ".", functions = NULL) {
+  draftFunctionDocumentation(
+    chat = chat,
+    pkgPath = pkgPath,
+    functions = functions,
+    sections = "title"
+  )
+}
+
+#' Draft or edit roxygen2 descriptions for exported package functions
+#'
+#' @description
+#' Convenience wrapper around [draftFunctionDocumentation()] targeting only
+#' `@description` blocks.
+#'
+#' @inheritParams draftFunctionDocumentation
+#' @inherit draftFunctionDocumentation return
+#' @export
+draftFunctionDescriptions <- function(chat, pkgPath = ".", functions = NULL) {
+  draftFunctionDocumentation(
+    chat = chat,
+    pkgPath = pkgPath,
+    functions = functions,
+    sections = "description"
+  )
+}
+
+#' Draft or edit roxygen2 argument documentation for exported package functions
+#'
+#' @description
+#' Convenience wrapper around [draftFunctionDocumentation()] targeting only
+#' `@param` tags (and any identifiable in-package `@inheritParams` origins).
+#'
+#' @inheritParams draftFunctionDocumentation
+#' @inherit draftFunctionDocumentation return
+#' @export
+draftFunctionArguments <- function(chat, pkgPath = ".", functions = NULL) {
+  draftFunctionDocumentation(
+    chat = chat,
+    pkgPath = pkgPath,
+    functions = functions,
+    sections = "arguments"
+  )
+}
+
+#' Draft or edit roxygen2 return documentation for exported package functions
+#'
+#' @description
+#' Convenience wrapper around [draftFunctionDocumentation()] targeting only
+#' `@return` / `@returns` tags.
+#'
+#' @inheritParams draftFunctionDocumentation
+#' @inherit draftFunctionDocumentation return
+#' @export
+draftFunctionReturn <- function(chat, pkgPath = ".", functions = NULL) {
+  draftFunctionDocumentation(
+    chat = chat,
+    pkgPath = pkgPath,
+    functions = functions,
+    sections = "return"
+  )
+}
+
+# --- Input validation, planning, and reporting -------------------------------
+
+validate_doc_inputs <- function(chat, pkgPath, functions, sections) {
   if (missing(chat) || !inherits(chat, "Chat")) {
     cli::cli_abort(
       "{.arg chat} must be provided as an {.pkg ellmer} {.cls Chat} object."
@@ -57,26 +308,10 @@ draftFunctionDocumentation <- function(
     )
   }
 
-  if (!is.null(functions) && length(functions) == 0L) {
-    cli::cli_alert_info("{.arg functions} is empty; no files changed.")
-    return(invisible(list()))
-  }
+  list(sections = sections, r_dir = r_dir)
+}
 
-  # --- Pass 1: Scan all R/ files and build block index -----------------------
-
-  scan <- scan_package_blocks(pkgPath, r_dir)
-  all_blocks <- scan$blocks
-  file_lines <- scan$file_lines
-
-  if (length(all_blocks) == 0L) {
-    cli::cli_alert_info("No parseable R files found in {.path {r_dir}}.")
-    return(invisible(list()))
-  }
-
-  # Map aliases/topics/function names -> block index for @inherit* lookup
-  alias_map <- build_alias_map(all_blocks)
-
-  # Identify primary targets (exported functions matching `functions`)
+build_target_plan <- function(all_blocks, functions, sections, alias_map) {
   target_plan <- list()
   matched_fns <- character()
 
@@ -157,165 +392,43 @@ draftFunctionDocumentation <- function(
     }
   }
 
-  n_total <- length(target_plan)
-  if (n_total == 0L) {
-    cli::cli_alert_info(
-      "No matching exported functions with roxygen blocks found."
-    )
-    cli::cli_alert_info("No files changed.")
-    return(invisible(list()))
-  }
+  list(plan = target_plan, inherited_info = inherited_info)
+}
 
-  # Group targets by file, ordered bottom-to-top so line indices stay valid
-  plan_list <- unname(target_plan)
-  plan_files <- vapply(
-    plan_list,
-    function(p) all_blocks[[p$idx]]$file_path,
-    character(1)
-  )
-  unique_files <- unique(plan_files)
-
-  # --- Pass 2: Draft or edit sections with cli progress bar ------------------
-
-  results <- list()
-  changed_files <- character()
-  n_updated <- 0L
-  n_skipped <- 0L
-  n_failed <- 0L
-  done <- 0L
-
-  pb_id <- cli::cli_progress_bar(
-    name = "Drafting documentation",
-    total = n_total,
-    format = paste(
-      "{cli::pb_spin} [{cli::pb_current}/{cli::pb_total}]",
-      "{cli::pb_bar} {cli::pb_percent} | {cli::pb_status} {cli::pb_eta_str}"
-    ),
-    clear = TRUE
+query_doc_llm <- function(
+    chat,
+    blk,
+    state,
+    req_sections,
+    inherited_params,
+    inherited_by,
+    all_blocks
+) {
+  schema <- build_doc_schema(req_sections)
+  sys_prompt <- build_system_prompt(req_sections)
+  user_prompt <- build_user_prompt(
+    blk = blk,
+    state = state,
+    req_sections = req_sections,
+    inherited_params = inherited_params,
+    inherited_by = inherited_by,
+    all_blocks = all_blocks
   )
 
-  for (file_path in unique_files) {
-    lines <- file_lines[[file_path]]
-    file_plans <- plan_list[plan_files == file_path]
-    file_lines_order <- vapply(
-      file_plans,
-      function(p) all_blocks[[p$idx]]$fn_line,
-      integer(1)
-    )
-    file_plans <- file_plans[order(file_lines_order, decreasing = TRUE)]
-    file_changed <- FALSE
-
-    for (tp in file_plans) {
-      done <- done + 1L
-      blk <- all_blocks[[tp$idx]]
-      key <- blk$key
-
-      cli::cli_progress_update(
-        id = pb_id,
-        set = done - 1L,
-        status = key,
-        force = TRUE
-      )
-
-      rox_range <- get_rox_range(lines, blk$fn_line)
-      if (is.null(rox_range)) {
-        n_skipped <- n_skipped + 1L
-        cli::cli_warn("Skipping {.code {key}} (no roxygen block).")
-        next
-      }
-      rox_lines <- lines[rox_range]
-
-      # Gather current state of requested sections
-      inh <- inherited_info[[as.character(tp$idx)]]
-      inherited_params <- if (!is.null(inh)) inh$inherited_params else character()
-
-      state <- extract_block_state(
-        rox_lines = rox_lines,
-        formals_names = blk$formals,
-        sections = tp$sections,
-        inherited_params = inherited_params,
-        only_params = tp$only_params
-      )
-
-      req_sections <- state$active_sections
-      if (length(req_sections) == 0L) {
-        n_skipped <- n_skipped + 1L
-        cli::cli_alert_info(
-          "Skipped {.code {key}} (all parameters inherited or no applicable sections)."
-        )
-        next
-      }
-
-      # Build dynamic schema + prompt for the active sections
-      schema <- build_doc_schema(req_sections)
-      sys_prompt <- build_system_prompt(req_sections)
-      user_prompt <- build_user_prompt(
-        blk = blk,
-        state = state,
-        req_sections = req_sections,
-        inherited_params = inherited_params,
-        inherited_by = tp$inherited_by,
-        all_blocks = all_blocks
-      )
-
-      c_run <- chat$clone()
-      c_run$set_turns(list())
-      c_run$set_system_prompt(sys_prompt)
-      res <- tryCatch(
-        c_run$chat_structured(user_prompt, type = schema, echo = "none"),
-        error = function(e) {
-          msg <- conditionMessage(e)
-          cli::cli_warn("API error on {.code {key}}: {msg}")
-          NULL
-        }
-      )
-      if (is.null(res)) {
-        n_failed <- n_failed + 1L
-        next
-      }
-
-      # Validate and apply edits intra-block (return -> arguments -> description -> title)
-      applied <- apply_section_updates(
-        rox_lines = rox_lines,
-        res = res,
-        state = state,
-        req_sections = req_sections,
-        formals_names = blk$formals,
-        key = key
-      )
-
-      if (applied$n_errors > 0L && length(applied$changes) == 0L) {
-        n_failed <- n_failed + 1L
-        next
-      }
-
-      if (length(applied$changes) == 0L) {
-        n_skipped <- n_skipped + 1L
-        cli::cli_alert_info("Skipped {.code {key}} (no edits needed).")
-        next
-      }
-
-      before <- lines[seq_along(lines) < min(rox_range)]
-      after <- lines[seq_along(lines) > max(rox_range)]
-      lines <- c(before, applied$rox_lines, after)
-
-      results[[key]] <- applied$changes
-      n_updated <- n_updated + 1L
-      file_changed <- TRUE
-
-      summary_parts <- paste(names(applied$changes), collapse = ", ")
-      cli::cli_alert_success("Updated {.code {key}} ({summary_parts}).")
+  c_run <- chat$clone()
+  c_run$set_turns(list())
+  c_run$set_system_prompt(sys_prompt)
+  tryCatch(
+    c_run$chat_structured(user_prompt, type = schema, echo = "none"),
+    error = function(e) {
+      msg <- conditionMessage(e)
+      cli::cli_warn("API error on {.code {blk$key}}: {msg}")
+      NULL
     }
+  )
+}
 
-    if (file_changed) {
-      writeLines(lines, file_path)
-      changed_files <- c(changed_files, basename(file_path))
-    }
-  }
-
-  cli::cli_progress_update(id = pb_id, set = n_total, force = TRUE)
-  cli::cli_progress_done(id = pb_id)
-
+report_doc_summary <- function(n_updated, n_skipped, n_failed, changed_files) {
   cli::cli_rule()
   cli::cli_alert_success(
     "Done: {n_updated} updated, {n_skipped} skipped, {n_failed} failed."
@@ -329,80 +442,6 @@ draftFunctionDocumentation <- function(
   } else {
     cli::cli_alert_info("No files changed.")
   }
-
-  invisible(results)
-}
-
-#' Draft or edit roxygen2 titles for exported package functions
-#'
-#' @description
-#' Convenience wrapper around [draftFunctionDocumentation()] targeting only
-#' function titles.
-#'
-#' @inheritParams draftFunctionDocumentation
-#' @returns Invisibly returns a named list of drafted or edited titles.
-#' @export
-draftFunctionTitles <- function(chat, pkgPath = ".", functions = NULL) {
-  draftFunctionDocumentation(
-    chat = chat,
-    pkgPath = pkgPath,
-    functions = functions,
-    sections = "title"
-  )
-}
-
-#' Draft or edit roxygen2 descriptions for exported package functions
-#'
-#' @description
-#' Convenience wrapper around [draftFunctionDocumentation()] targeting only
-#' `@description` blocks.
-#'
-#' @inheritParams draftFunctionDocumentation
-#' @returns Invisibly returns a named list of drafted or edited descriptions.
-#' @export
-draftFunctionDescriptions <- function(chat, pkgPath = ".", functions = NULL) {
-  draftFunctionDocumentation(
-    chat = chat,
-    pkgPath = pkgPath,
-    functions = functions,
-    sections = "description"
-  )
-}
-
-#' Draft or edit roxygen2 argument documentation for exported package functions
-#'
-#' @description
-#' Convenience wrapper around [draftFunctionDocumentation()] targeting only
-#' `@param` tags (and any identifiable in-package `@inheritParams` origins).
-#'
-#' @inheritParams draftFunctionDocumentation
-#' @returns Invisibly returns a named list of drafted or edited arguments.
-#' @export
-draftFunctionArguments <- function(chat, pkgPath = ".", functions = NULL) {
-  draftFunctionDocumentation(
-    chat = chat,
-    pkgPath = pkgPath,
-    functions = functions,
-    sections = "arguments"
-  )
-}
-
-#' Draft or edit roxygen2 return documentation for exported package functions
-#'
-#' @description
-#' Convenience wrapper around [draftFunctionDocumentation()] targeting only
-#' `@return` / `@returns` tags.
-#'
-#' @inheritParams draftFunctionDocumentation
-#' @returns Invisibly returns a named list of drafted or edited return sections.
-#' @export
-draftFunctionReturn <- function(chat, pkgPath = ".", functions = NULL) {
-  draftFunctionDocumentation(
-    chat = chat,
-    pkgPath = pkgPath,
-    functions = functions,
-    sections = "return"
-  )
 }
 
 # --- Scanning & inheritance resolution ---------------------------------------
@@ -410,84 +449,78 @@ draftFunctionReturn <- function(chat, pkgPath = ".", functions = NULL) {
 scan_package_blocks <- function(pkgPath, r_dir) {
   exported_ns <- get_exported_names(pkgPath)
   r_files <- sort(list.files(r_dir, pattern = "\\.[Rr]$", full.names = TRUE))
-  blocks_out <- list()
   file_lines <- list()
 
-  pkg_env <- tryCatch(
-    roxygen2::env_package(pkgPath),
-    error = function(e) NULL
-  )
-
-  for (file_path in r_files) {
+  per_file_blocks <- lapply(r_files, function(file_path) {
     lines <- readLines(file_path, warn = FALSE, encoding = "UTF-8")
-    file_lines[[file_path]] <- lines
+    file_lines[[file_path]] <<- lines
+
     parsed <- tryCatch(
-      if (!is.null(pkg_env)) {
-        roxygen2::parse_file(file_path, env = pkg_env)
-      } else {
-        roxygen2::parse_file(file_path)
-      },
+      parse(file_path, keep.source = TRUE),
       error = function(e) {
         msg <- conditionMessage(e)
         cli::cli_warn("Could not parse {.file {basename(file_path)}}: {msg}")
-        list()
+        expression()
       }
     )
+    srcrefs <- attr(parsed, "srcref")
+    if (length(parsed) == 0L || length(srcrefs) != length(parsed)) {
+      return(list())
+    }
 
-    for (b in parsed) {
-      fn_line <- if (length(b$line) == 1L) as.integer(b$line) else NA_integer_
+    blocks <- lapply(seq_along(parsed), function(i) {
+      expr <- parsed[[i]]
+      sr <- srcrefs[[i]]
+      if (is.null(sr)) {
+        return(NULL)
+      }
+      fn_line <- as.integer(sr[[1L]])
       if (is.na(fn_line)) {
-        next
+        return(NULL)
       }
 
-      is_fn <- !is.null(b$object) && inherits(b$object$value, "function")
-      tags <- vapply(b$tags, `[[`, character(1), "tag")
-      tag_vals <- vapply(
-        b$tags,
-        function(tg) {
-          if (is.character(tg$raw) && length(tg$raw) == 1L) trimws(tg$raw) else ""
-        },
-        character(1)
-      )
+      is_fn <- is.call(expr) &&
+        length(expr) == 3L &&
+        is.symbol(expr[[1L]]) &&
+        as.character(expr[[1L]]) %in% c("<-", "=") &&
+        (is.symbol(expr[[2L]]) || is.character(expr[[2L]])) &&
+        is.call(expr[[3L]]) &&
+        identical(expr[[3L]][[1L]], as.name("function"))
 
-      name_tags <- tag_vals[tags %in% c("name", "rdname")]
+      rox_range <- get_rox_range(lines, fn_line)
+      rox_lines <- if (!is.null(rox_range)) lines[rox_range] else character()
+
+      extract_tag_vals <- function(tag) {
+        hits <- grep(paste0("^\\s*#'\\s*@", tag, "\\s+"), rox_lines, value = TRUE)
+        trimws(sub(paste0("^\\s*#'\\s*@", tag, "\\s+"), "", hits))
+      }
+
+      name_tags <- c(extract_tag_vals("name"), extract_tag_vals("rdname"))
       alias_tags <- unlist(
-        strsplit(tag_vals[tags == "aliases"], "\\s+"),
+        strsplit(extract_tag_vals("aliases"), "\\s+"),
         use.names = FALSE
       )
 
-      candidates <- c(
-        if (!is.null(b$object)) b$object$alias,
-        if (!is.null(b$object)) b$object$topic,
-        name_tags
-      )
+      expr_name <- if (is_fn) as.character(expr[[2L]]) else character()
+      candidates <- c(expr_name, name_tags)
       candidates <- candidates[!is.na(candidates) & nzchar(candidates)]
       if (length(candidates) == 0L) {
-        next
+        return(NULL)
       }
+
       fn_name <- candidates[[1L]]
       aliases <- unique(c(candidates, alias_tags))
       aliases <- aliases[!is.na(aliases) & nzchar(aliases)]
 
       is_exported <- is_fn && (
         fn_name %in% exported_ns ||
-          any(tolower(tags) %in% c("export", "exports3method"))
+          any(grepl("^\\s*#'\\s*@export(S3Method)?\\b", rox_lines, ignore.case = TRUE))
       )
 
-      rox_range <- get_rox_range(lines, fn_line)
-      rox_lines <- if (!is.null(rox_range)) lines[rox_range] else character()
-      param_entries <- if (length(rox_lines) > 0L) {
-        get_param_entries(rox_lines)
-      } else {
-        list()
-      }
-      inherit_specs <- if (length(rox_lines) > 0L) {
-        parse_inherit_tags(rox_lines)
-      } else {
-        list()
-      }
+      param_entries <- if (length(rox_lines) > 0L) get_param_entries(rox_lines) else list()
+      inherit_specs <- if (length(rox_lines) > 0L) parse_inherit_tags(rox_lines) else list()
 
-      blocks_out[[length(blocks_out) + 1L]] <- list(
+      list(
         file_path = file_path,
         fn_line = fn_line,
         fn_name = fn_name,
@@ -495,8 +528,8 @@ scan_package_blocks <- function(pkgPath, r_dir) {
         aliases = aliases,
         is_fn = is_fn,
         is_exported = is_exported,
-        fn_obj = if (is_fn) b$object$value else NULL,
-        formals = if (is_fn) names(formals(b$object$value)) else character(),
+        fn_source = if (is_fn) paste(as.character(sr, useSource = TRUE), collapse = "\n") else "",
+        formals = if (is_fn) names(expr[[3L]][[2L]]) %||% character() else character(),
         rox_range = rox_range,
         param_names = unlist(
           lapply(param_entries, `[[`, "names"),
@@ -504,10 +537,15 @@ scan_package_blocks <- function(pkgPath, r_dir) {
         ),
         inherit_specs = inherit_specs
       )
-    }
-  }
+    })
 
-  list(blocks = blocks_out, file_lines = file_lines)
+    Filter(Negate(is.null), blocks)
+  })
+
+  list(
+    blocks = unlist(per_file_blocks, recursive = FALSE),
+    file_lines = file_lines
+  )
 }
 
 build_alias_map <- function(blocks) {
@@ -523,44 +561,29 @@ build_alias_map <- function(blocks) {
 }
 
 parse_inherit_tags <- function(rox_lines) {
-  specs <- list()
-
-  # @inheritParams source
-  for (ln in grep("^\\s*#'\\s*@inheritParams\\b", rox_lines, value = TRUE)) {
-    rest <- trimws(sub("^\\s*#'\\s*@inheritParams\\s+", "", ln))
-    src <- strsplit(rest, "\\s+")[[1L]][1L]
-    if (!is.na(src) && nzchar(src)) {
-      specs[[length(specs) + 1L]] <- list(type = "params", source = src)
+  hits <- grep("^\\s*#'\\s*@inherit(Params|DotParams)?\\s+", rox_lines, value = TRUE)
+  specs <- lapply(hits, function(ln) {
+    toks <- strsplit(trimws(sub("^\\s*#'\\s*", "", ln)), "\\s+")[[1L]]
+    if (length(toks) < 2L) {
+      return(NULL)
     }
-  }
-
-  # @inherit source [fields...]
-  for (ln in grep("^\\s*#'\\s*@inherit\\s+", rox_lines, value = TRUE)) {
-    rest <- trimws(sub("^\\s*#'\\s*@inherit\\s+", "", ln))
-    toks <- strsplit(rest, "\\s+")[[1L]]
-    if (length(toks) >= 1L && nzchar(toks[[1L]])) {
-      fields <- toks[-1L]
-      if (length(fields) == 0L || "params" %in% fields) {
-        specs[[length(specs) + 1L]] <- list(type = "params", source = toks[[1L]])
+    tag <- toks[[1L]]
+    src <- toks[[2L]]
+    if (tag == "@inherit") {
+      fields <- toks[-(1:2)]
+      if (length(fields) > 0L && !("params" %in% fields)) {
+        return(NULL)
       }
+      return(list(type = "params", source = src))
     }
-  }
-
-  # @inheritDotParams source [args...]
-  for (ln in grep("^\\s*#'\\s*@inheritDotParams\\b", rox_lines, value = TRUE)) {
-    rest <- trimws(sub("^\\s*#'\\s*@inheritDotParams\\s+", "", ln))
-    src <- strsplit(rest, "\\s+")[[1L]][1L]
-    if (!is.na(src) && nzchar(src)) {
-      specs[[length(specs) + 1L]] <- list(type = "dot_params", source = src)
-    }
-  }
-
-  specs
+    type <- if (tag == "@inheritDotParams") "dot_params" else "params"
+    list(type = type, source = src)
+  })
+  Filter(Negate(is.null), specs)
 }
 
 resolve_inherited_params <- function(blk, all_blocks, alias_map) {
-  local_documented <- blk$param_names
-  remaining <- setdiff(blk$formals, local_documented)
+  remaining <- setdiff(blk$formals, blk$param_names)
   inherited_params <- character()
   origins <- list()
 
@@ -568,7 +591,7 @@ resolve_inherited_params <- function(blk, all_blocks, alias_map) {
     return(list(inherited_params = character(), origins = list()))
   }
 
-  # Recursively find where each parameter originates in-package
+  # Helper to recursively find where each parameter originates in-package
   find_origin_params <- function(source_name, visited = character()) {
     if (source_name %in% visited) {
       return(list())
@@ -580,8 +603,7 @@ resolve_inherited_params <- function(blk, all_blocks, alias_map) {
     }
     ob <- all_blocks[[idx]]
     res <- list()
-    own <- unique(c(ob$param_names, ob$formals))
-    for (p in own) {
+    for (p in unique(c(ob$param_names, ob$formals))) {
       res[[p]] <- idx
     }
     for (sp in ob$inherit_specs) {
@@ -679,10 +701,12 @@ extract_block_state <- function(
 
   param_entries <- get_param_entries(rox_lines)
   target_params <- list()
+  preserved_params <- character()
 
   if ("arguments" %in% sections) {
     documented_names <- character()
     for (pe in param_entries) {
+      # Keep existing @param if it overlaps formals or only_params (or if non-fn doc block)
       keep <- if (!is.null(only_params)) {
         any(pe$names %in% only_params)
       } else if (length(formals_names) > 0L) {
@@ -691,20 +715,24 @@ extract_block_state <- function(
         TRUE
       }
       if (keep) {
-        target_params[[pe$raw_name]] <- list(
-          name = pe$raw_name,
-          existing = pe$text,
-          has_existing = nzchar(pe$text)
-        )
         documented_names <- c(documented_names, pe$names)
+        if (has_inline_r_code(pe$text)) {
+          preserved_params <- c(preserved_params, pe$raw_name)
+        } else {
+          target_params[[pe$raw_name]] <- list(
+            name = pe$raw_name,
+            existing = pe$text,
+            has_existing = nzchar(pe$text)
+          )
+        }
       }
     }
 
-    missing_candidates <- if (!is.null(only_params)) {
-      setdiff(only_params, c(documented_names, inherited_params))
-    } else {
-      setdiff(formals_names, c(documented_names, inherited_params))
-    }
+    candidate_params <- only_params %||% formals_names
+    missing_candidates <- setdiff(
+      candidate_params,
+      c(documented_names, inherited_params)
+    )
     for (p in missing_candidates) {
       target_params[[p]] <- list(
         name = p,
@@ -721,28 +749,24 @@ extract_block_state <- function(
 
   list(
     active_sections = active_sections,
+    preserved_params = preserved_params,
     title = list(text = title_text, has_existing = nzchar(title_text)),
     description = list(text = desc_text, has_existing = nzchar(desc_text)),
     return = list(
       text = ret_text,
       has_existing = nzchar(ret_text),
-      tag = if (!is.null(ret_info)) ret_info$tag else "@returns"
+      tag = ret_info$tag %||% "@returns"
     ),
     arguments = target_params
   )
 }
 
 build_doc_schema <- function(req_sections) {
-  needs_edit_desc <- paste(
-    "TRUE if drafted, or if existing text needed edits for factual accuracy,",
-    "missing important details, simplifying heavy technical jargon, or",
-    "applying required formatting rules (such as logical argument phrasing);",
-    "FALSE otherwise."
-  )
-
   make_text_obj <- function(desc_hint) {
     ellmer::type_object(
-      needs_edit = ellmer::type_boolean(needs_edit_desc),
+      needs_edit = ellmer::type_boolean(
+        "TRUE if drafted or edited for factual accuracy/missing details; FALSE otherwise."
+      ),
       reason = ellmer::type_string(
         "Brief one-sentence note explaining why an edit was or was not made."
       ),
@@ -758,7 +782,7 @@ build_doc_schema <- function(req_sections) {
   }
   if ("description" %in% req_sections) {
     fields$description <- make_text_obj(
-      "Plain, jargon-free roxygen2 description text only (paragraphs separated by a blank line). Empty string if needs_edit is FALSE."
+      "Plain roxygen2 description text only (paragraphs separated by a blank line). Empty string if needs_edit is FALSE."
     )
   }
   if ("arguments" %in% req_sections) {
@@ -768,24 +792,21 @@ build_doc_schema <- function(req_sections) {
         name = ellmer::type_string(
           "Exact parameter name as listed in the prompt (including grouped names like 'x,y')."
         ),
-        needs_edit = ellmer::type_boolean(needs_edit_desc),
+        needs_edit = ellmer::type_boolean(
+          "TRUE if drafted or edited for factual accuracy/missing details; FALSE otherwise."
+        ),
         reason = ellmer::type_string(
           "Brief one-sentence note explaining why an edit was or was not made."
         ),
         description = ellmer::type_string(
-          paste(
-            "Plain, readable roxygen2 parameter description (no @param or parameter name prefix).",
-            "Do not state default values and avoid type jargon.",
-            "For single logical inputs, always start with '`TRUE` or `FALSE`. If `TRUE`, ... If `FALSE`, ...' (if `NULL` is also allowed, explain it at the end of the `If FALSE` sentence, e.g. '; if `NULL`, ...').",
-            "Empty string if needs_edit is FALSE."
-          )
+          "Plain roxygen2 parameter description text only (no @param or parameter name prefix). Empty string if needs_edit is FALSE."
         )
       )
     )
   }
   if ("return" %in% req_sections) {
     fields$return <- make_text_obj(
-      "Plain, jargon-free roxygen2 return value description only (no @return or @returns prefix). Empty string if needs_edit is FALSE."
+      "Plain roxygen2 return value description only (no @return or @returns prefix). Empty string if needs_edit is FALSE."
     )
   }
 
@@ -795,51 +816,20 @@ build_doc_schema <- function(req_sections) {
 build_system_prompt <- function(req_sections) {
   rules <- c(
     "You are an expert R package developer writing and reviewing roxygen2 documentation.",
-    "Use British English, present tense, and concise, factual, plain, readable language.",
+    "Use British English, present tense, and concise, factual, jargon-free phrasing.",
     "Use roxygen2 markdown syntax (backticks like `subject_id`), NOT \\code{...}.",
     "Do NOT include `#'`, `@tags`, or markdown code fences in any text field.",
-    paste(
-      "For ANY section that already has existing text: preserve its wording, style, and structure;",
-      "ONLY edit to add missing important details, correct factual errors, replace heavy technical jargon with plain, readable language,",
-      "or enforce required formatting rules (such as the logical argument phrasing).",
-      "Do NOT rewrite text that is already accurate, complete, easy to read, and follows these rules; set `needs_edit` to FALSE."
-    )
+    "For ANY section that already has existing text: preserve its wording, style, and structure; ONLY edit to add missing important details or correct factual errors. Do NOT rewrite accurate text; set `needs_edit` to FALSE."
   )
 
-  if ("title" %in% req_sections) {
-    rules <- c(
-      rules,
-      "Title: concise single line in sentence case with no trailing full stop."
-    )
-  }
-  if ("description" %in% req_sections) {
-    rules <- c(
-      rules,
-      "Description: 2-8 sentences (optionally split into short paragraphs separated by a blank line). When drafting from scratch, generally start with `functionName()` followed by what it does."
-    )
-  }
-  if ("arguments" %in% req_sections) {
-    rules <- c(
-      rules,
-      paste(
-        "Arguments: explain clearly what the user should pass and how it affects the function.",
-        "Do NOT state what the argument defaults to (for example, do not write 'Defaults to ...' or 'By default, ...').",
-        "Avoid technical type jargon and write in plain, readable language (for example, write 'A column name' instead of 'Character scalar of length 1', or 'A vector of numbers' instead of 'Numeric vector').",
-        "For arguments expecting a single logical input, always start with '`TRUE` or `FALSE`. If `TRUE`, ... If `FALSE`, ...' explaining what happens in each case.",
-        "If `NULL` is also allowed, explain what `NULL` does at the end of the `If FALSE` sentence (for example, 'If `FALSE`, ...; if `NULL`, ...').",
-        "For existing arguments, replace type jargon with plain language, remove unnecessary stated defaults, and reformat logical arguments to follow the '`TRUE` or `FALSE`. If `TRUE`, ... If `FALSE`, ...' opening (noting `NULL` at the end of the `If FALSE` sentence if accepted).",
-        "Only return entries for the exact parameter names requested."
-      )
-    )
-  }
-  if ("return" %in% req_sections) {
-    rules <- c(
-      rules,
-      "Return: clearly describe what the function returns in plain language (its structure, invisibility if invisible, and key side effects if any)."
-    )
-  }
+  section_rules <- c(
+    title = "Title: concise single line in sentence case with no trailing full stop.",
+    description = "Description: 2-8 sentences (optionally split into short paragraphs separated by a blank line). When drafting from scratch, generally start with `functionName()` followed by what it does.",
+    arguments = "Arguments: state expected type/structure, default behaviour if relevant, and effect on the function. Only return entries for the exact parameter names requested.",
+    return = "Return: clearly describe the returned object's class, structure, invisibility (if invisible), and key side effects if any."
+  )
 
-  paste(rules, collapse = " ")
+  paste(c(rules, unname(section_rules[req_sections])), collapse = " ")
 }
 
 build_user_prompt <- function(
@@ -920,18 +910,15 @@ build_user_prompt <- function(
   if (blk$is_fn) {
     parts <- c(
       parts,
-      paste0("Function code:\n```r\n", get_fn_source(blk$fn_obj), "\n```")
+      paste0("Function code:\n```r\n", blk$fn_source, "\n```")
     )
   } else if (length(inherited_by) > 0L) {
-    ref_code <- character()
-    for (b in all_blocks) {
-      if (b$key %in% inherited_by && b$is_fn) {
-        ref_code <- c(
-          ref_code,
-          paste0("# ", b$key, "\n", get_fn_source(b$fn_obj))
-        )
-      }
-    }
+    # Non-function shared doc block: include referencing function code as context
+    ref_code <- vapply(
+      Filter(function(b) b$key %in% inherited_by && b$is_fn, all_blocks),
+      function(b) paste0("# ", b$key, "\n", b$fn_source),
+      character(1)
+    )
     if (length(ref_code) > 0L) {
       parts <- c(
         parts,
@@ -949,6 +936,67 @@ build_user_prompt <- function(
 
 # --- Intra-block validation and splicing -------------------------------------
 
+prepare_section_edit <- function(
+    text,
+    needs_edit,
+    existing,
+    has_existing,
+    label,
+    key,
+    format_fn,
+    single_line = FALSE,
+    check_first_line = FALSE
+) {
+  if (has_existing && !isTRUE(needs_edit)) {
+    return(list(status = "skip"))
+  }
+  cleaned <- sanitize_text(text, single_line = single_line)
+  if (is.null(cleaned)) {
+    cli::cli_warn("Skipping {label} for {.code {key}} (invalid output).")
+    return(list(status = "error"))
+  }
+  if (has_existing && identical(normalize_ws(cleaned), normalize_ws(existing))) {
+    return(list(status = "skip"))
+  }
+  formatted <- format_fn(cleaned)
+  to_check <- if (check_first_line) formatted else formatted[-1L]
+  if (has_accidental_tag(to_check)) {
+    cli::cli_warn(
+      "Skipping {label} for {.code {key}} (wrapped text introduced a roxygen tag)."
+    )
+    return(list(status = "error"))
+  }
+  list(status = "ok", cleaned = cleaned, lines = formatted)
+}
+
+splice_description <- function(rox_lines, formatted, had_existing) {
+  desc_range <- get_desc_range(rox_lines)
+  if (is.null(desc_range)) {
+    return(append(rox_lines, formatted, after = find_desc_insert_pos(rox_lines)))
+  }
+
+  is_explicit <- grepl("^\\s*#'\\s*@description\\b", rox_lines[desc_range[[1L]]])
+  before <- rox_lines[seq_along(rox_lines) < min(desc_range)]
+  after <- rox_lines[seq_along(rox_lines) > max(desc_range)]
+
+  # Preserve implicit @details prose when rewriting paragraph 2
+  if (had_existing && !is_explicit && length(after) > 0L) {
+    rem_txt <- trimws(sub("^\\s*#'\\s?", "", after))
+    next_tag <- grep("^@[A-Za-z]", rem_txt)
+    prose_end <- if (length(next_tag) > 0L) next_tag[[1L]] - 1L else length(rem_txt)
+    first_prose <- if (prose_end >= 1L) {
+      which(nzchar(rem_txt[seq_len(prose_end)]))[1L]
+    } else {
+      NA_integer_
+    }
+    if (!is.na(first_prose)) {
+      after <- append(after, "#' @details", after = first_prose - 1L)
+    }
+  }
+
+  c(before, formatted, after)
+}
+
 apply_section_updates <- function(
     rox_lines,
     res,
@@ -962,32 +1010,26 @@ apply_section_updates <- function(
 
   # 1. Return (@return / @returns preserved as-is)
   if ("return" %in% req_sections && !is.null(res$return)) {
-    item <- res$return
-    if (!state$return$has_existing || isTRUE(item$needs_edit)) {
-      cleaned <- sanitize_text(item$text)
-      if (is.null(cleaned)) {
-        cli::cli_warn("Skipping return for {.code {key}} (invalid output).")
-        n_errors <- n_errors + 1L
-      } else if (!state$return$has_existing ||
-                 !identical(normalize_ws(cleaned), normalize_ws(state$return$text))) {
-        ret_info <- get_return_range(rox_lines)
-        tag <- if (!is.null(ret_info)) ret_info$tag else state$return$tag
-        formatted <- format_tagged_text(tag, cleaned, inline_first = TRUE)
-        if (has_accidental_tag(formatted[-1L])) {
-          cli::cli_warn(
-            "Skipping return for {.code {key}} (wrapped text introduced a roxygen tag)."
-          )
-          n_errors <- n_errors + 1L
-        } else {
-          if (!is.null(ret_info)) {
-            rox_lines <- splice_range(rox_lines, ret_info$range, formatted)
-          } else {
-            insert_at <- find_return_insert_pos(rox_lines)
-            rox_lines <- append(rox_lines, formatted, after = insert_at)
-          }
-          changes$return <- cleaned
-        }
+    ret_info <- get_return_range(rox_lines)
+    tag <- ret_info$tag %||% state$return$tag
+    edit <- prepare_section_edit(
+      text = res$return$text,
+      needs_edit = res$return$needs_edit,
+      existing = state$return$text,
+      has_existing = state$return$has_existing,
+      label = "return",
+      key = key,
+      format_fn = function(txt) format_tagged_text(tag, txt, inline_first = TRUE)
+    )
+    if (edit$status == "error") {
+      n_errors <- n_errors + 1L
+    } else if (edit$status == "ok") {
+      rox_lines <- if (!is.null(ret_info)) {
+        splice_range(rox_lines, ret_info$range, edit$lines)
+      } else {
+        append(rox_lines, edit$lines, after = find_return_insert_pos(rox_lines))
       }
+      changes$return <- edit$cleaned
     }
   }
 
@@ -1009,39 +1051,27 @@ apply_section_updates <- function(
         next
       }
       st <- state$arguments[[nm]]
-      if (st$has_existing && isFALSE(item$needs_edit)) {
-        next
-      }
-      cleaned <- sanitize_text(item$description)
-      if (is.null(cleaned)) {
-        cli::cli_warn(
-          "Skipping @param {.code {nm}} for {.code {key}} (invalid output)."
-        )
-        n_errors <- n_errors + 1L
-        next
-      }
-      if (st$has_existing &&
-          identical(normalize_ws(cleaned), normalize_ws(st$existing))) {
-        next
-      }
-      formatted <- format_tagged_text(
-        paste0("@param ", nm),
-        cleaned,
-        inline_first = TRUE
+      edit <- prepare_section_edit(
+        text = item$description,
+        needs_edit = item$needs_edit,
+        existing = st$existing,
+        has_existing = st$has_existing,
+        label = paste0("@param ", nm),
+        key = key,
+        format_fn = function(txt) {
+          format_tagged_text(paste0("@param ", nm), txt, inline_first = TRUE)
+        }
       )
-      if (has_accidental_tag(formatted[-1L])) {
-        cli::cli_warn(
-          "Skipping @param {.code {nm}} for {.code {key}} (wrapped text introduced a roxygen tag)."
-        )
+      if (edit$status == "error") {
         n_errors <- n_errors + 1L
-        next
+      } else if (edit$status == "ok") {
+        if (st$has_existing) {
+          edited_params[[nm]] <- edit$lines
+        } else {
+          new_params[[nm]] <- edit$lines
+        }
+        arg_changes[[nm]] <- edit$cleaned
       }
-      if (st$has_existing) {
-        edited_params[[nm]] <- formatted
-      } else {
-        new_params[[nm]] <- formatted
-      }
-      arg_changes[[nm]] <- cleaned
     }
 
     # Apply edits to existing @param entries bottom-to-top
@@ -1061,8 +1091,7 @@ apply_section_updates <- function(
       ordered_new <- intersect(formals_names, names(new_params))
       ordered_new <- c(ordered_new, setdiff(names(new_params), ordered_new))
       new_lines <- unlist(new_params[ordered_new], use.names = FALSE)
-      insert_at <- find_param_insert_pos(rox_lines)
-      rox_lines <- append(rox_lines, new_lines, after = insert_at)
+      rox_lines <- append(rox_lines, new_lines, after = find_param_insert_pos(rox_lines))
     }
 
     if (length(arg_changes) > 0L) {
@@ -1072,85 +1101,60 @@ apply_section_updates <- function(
 
   # 3. Description (@description)
   if ("description" %in% req_sections && !is.null(res$description)) {
-    item <- res$description
-    if (!state$description$has_existing || isTRUE(item$needs_edit)) {
-      cleaned <- sanitize_text(item$text)
-      if (is.null(cleaned)) {
-        cli::cli_warn("Skipping description for {.code {key}} (invalid output).")
-        n_errors <- n_errors + 1L
-      } else if (!state$description$has_existing ||
-                 !identical(normalize_ws(cleaned), normalize_ws(state$description$text))) {
-        formatted <- format_tagged_text("@description", cleaned, inline_first = FALSE)
-        if (has_accidental_tag(formatted[-1L])) {
-          cli::cli_warn(
-            "Skipping description for {.code {key}} (wrapped text introduced a roxygen tag)."
-          )
-          n_errors <- n_errors + 1L
-        } else {
-          desc_range <- get_desc_range(rox_lines)
-          if (!is.null(desc_range)) {
-            is_explicit <- grepl("^\\s*#'\\s*@description\\b", rox_lines[desc_range[[1L]]])
-            before <- rox_lines[seq_along(rox_lines) < min(desc_range)]
-            after <- rox_lines[seq_along(rox_lines) > max(desc_range)]
-
-            # Preserve implicit @details prose when rewriting paragraph 2
-            if (state$description$has_existing && !is_explicit && length(after) > 0L) {
-              rem_txt <- trimws(sub("^\\s*#'\\s?", "", after))
-              next_tag <- grep("^@[A-Za-z]", rem_txt)
-              prose_end <- if (length(next_tag) > 0L) next_tag[[1L]] - 1L else length(rem_txt)
-              first_prose <- if (prose_end >= 1L) {
-                which(nzchar(rem_txt[seq_len(prose_end)]))[1L]
-              } else {
-                NA_integer_
-              }
-              if (!is.na(first_prose)) {
-                after <- append(after, "#' @details", after = first_prose - 1L)
-              }
-            }
-            rox_lines <- c(before, formatted, after)
-          } else {
-            insert_at <- find_desc_insert_pos(rox_lines)
-            rox_lines <- append(rox_lines, formatted, after = insert_at)
-          }
-          changes$description <- cleaned
-        }
+    edit <- prepare_section_edit(
+      text = res$description$text,
+      needs_edit = res$description$needs_edit,
+      existing = state$description$text,
+      has_existing = state$description$has_existing,
+      label = "description",
+      key = key,
+      format_fn = function(txt) {
+        format_tagged_text("@description", txt, inline_first = FALSE)
       }
+    )
+    if (edit$status == "error") {
+      n_errors <- n_errors + 1L
+    } else if (edit$status == "ok") {
+      rox_lines <- splice_description(
+        rox_lines = rox_lines,
+        formatted = edit$lines,
+        had_existing = state$description$has_existing
+      )
+      changes$description <- edit$cleaned
     }
   }
 
   # 4. Title
   if ("title" %in% req_sections && !is.null(res$title)) {
-    item <- res$title
-    if (!state$title$has_existing || isTRUE(item$needs_edit)) {
-      cleaned <- sanitize_text(item$text, single_line = TRUE)
-      if (is.null(cleaned)) {
-        cli::cli_warn("Skipping title for {.code {key}} (invalid output).")
-        n_errors <- n_errors + 1L
-      } else if (!state$title$has_existing ||
-                 !identical(normalize_ws(cleaned), normalize_ws(state$title$text))) {
-        title_range <- get_title_range(rox_lines)
-        is_explicit <- !is.null(title_range) &&
-          grepl("^\\s*#'\\s*@title\\b", rox_lines[title_range[[1L]]])
-        formatted <- if (is_explicit) {
-          format_tagged_text("@title", cleaned, inline_first = TRUE)
+    title_range <- get_title_range(rox_lines)
+    is_explicit <- !is.null(title_range) &&
+      grepl("^\\s*#'\\s*@title\\b", rox_lines[title_range[[1L]]])
+    edit <- prepare_section_edit(
+      text = res$title$text,
+      needs_edit = res$title$needs_edit,
+      existing = state$title$text,
+      has_existing = state$title$has_existing,
+      label = "title",
+      key = key,
+      single_line = TRUE,
+      check_first_line = !is_explicit,
+      format_fn = function(txt) {
+        if (is_explicit) {
+          format_tagged_text("@title", txt, inline_first = TRUE)
         } else {
-          paste0("#' ", strwrap(cleaned, width = 76L))
-        }
-        check_lines <- if (is_explicit) formatted[-1L] else formatted
-        if (has_accidental_tag(check_lines)) {
-          cli::cli_warn(
-            "Skipping title for {.code {key}} (wrapped text introduced a roxygen tag)."
-          )
-          n_errors <- n_errors + 1L
-        } else {
-          if (!is.null(title_range)) {
-            rox_lines <- splice_range(rox_lines, title_range, formatted)
-          } else {
-            rox_lines <- c(formatted, "#'", rox_lines)
-          }
-          changes$title <- cleaned
+          paste0("#' ", strwrap(txt, width = 76L))
         }
       }
+    )
+    if (edit$status == "error") {
+      n_errors <- n_errors + 1L
+    } else if (edit$status == "ok") {
+      rox_lines <- if (!is.null(title_range)) {
+        splice_range(rox_lines, title_range, edit$lines)
+      } else {
+        c(edit$lines, "#'", rox_lines)
+      }
+      changes$title <- edit$cleaned
     }
   }
 
@@ -1221,48 +1225,37 @@ get_tag_span <- function(rox_lines, start_rel) {
   seq.int(start_rel, start_rel + max(non_empty) - 1L)
 }
 
-get_title_range <- function(rox_lines) {
-  title_tag <- grep("^\\s*#'\\s*@title\\b", rox_lines)
-  if (length(title_tag) > 0L) {
-    return(get_tag_span(rox_lines, title_tag[[1L]]))
-  }
+get_intro_paragraphs <- function(rox_lines) {
   all_tags <- grep("^\\s*#'\\s*@[A-Za-z]", rox_lines)
   pre_end <- if (length(all_tags) > 0L) all_tags[[1L]] - 1L else length(rox_lines)
   if (pre_end < 1L) {
-    return(NULL)
+    return(list())
   }
   stripped <- trimws(sub("^\\s*#'\\s?", "", rox_lines[seq_len(pre_end)]))
   is_blank <- !nzchar(stripped)
   non_blank <- which(!is_blank)
   if (length(non_blank) == 0L) {
-    return(NULL)
+    return(list())
   }
-  para_id <- cumsum(is_blank)[non_blank]
-  non_blank[para_id == unique(para_id)[[1L]]]
+  unname(split(non_blank, cumsum(is_blank)[non_blank]))
+}
+
+get_title_range <- function(rox_lines) {
+  hit <- grep("^\\s*#'\\s*@title\\b", rox_lines)
+  if (length(hit) > 0L) {
+    return(get_tag_span(rox_lines, hit[[1L]]))
+  }
+  paras <- get_intro_paragraphs(rox_lines)
+  if (length(paras) >= 1L) paras[[1L]] else NULL
 }
 
 get_desc_range <- function(rox_lines) {
-  desc_tag <- grep("^\\s*#'\\s*@description\\b", rox_lines)
-  if (length(desc_tag) > 0L) {
-    return(get_tag_span(rox_lines, desc_tag[[1L]]))
+  hit <- grep("^\\s*#'\\s*@description\\b", rox_lines)
+  if (length(hit) > 0L) {
+    return(get_tag_span(rox_lines, hit[[1L]]))
   }
-  all_tags <- grep("^\\s*#'\\s*@[A-Za-z]", rox_lines)
-  pre_end <- if (length(all_tags) > 0L) all_tags[[1L]] - 1L else length(rox_lines)
-  if (pre_end < 1L) {
-    return(NULL)
-  }
-  stripped <- trimws(sub("^\\s*#'\\s?", "", rox_lines[seq_len(pre_end)]))
-  is_blank <- !nzchar(stripped)
-  non_blank <- which(!is_blank)
-  if (length(non_blank) == 0L) {
-    return(NULL)
-  }
-  para_id <- cumsum(is_blank)[non_blank]
-  para_ids <- unique(para_id)
-  if (length(para_ids) < 2L) {
-    return(NULL)
-  }
-  non_blank[para_id == para_ids[[2L]]]
+  paras <- get_intro_paragraphs(rox_lines)
+  if (length(paras) >= 2L) paras[[2L]] else NULL
 }
 
 get_param_entries <- function(rox_lines) {
@@ -1333,7 +1326,7 @@ find_return_insert_pos <- function(rox_lines) {
 
 extract_tagged_text <- function(block_lines, tag_pattern) {
   stripped <- trimws(
-    sub(paste0("^\\s*#'\\s*(", tag_pattern, "(?:\\s+|$))?"), "", block_lines)
+    sub(paste0("^\\s*#'\\s*(", tag_pattern, "(\\s+|$))?"), "", block_lines)
   )
   first <- which(nzchar(stripped))[1L]
   if (is.na(first)) {
@@ -1353,7 +1346,7 @@ sanitize_text <- function(text, single_line = FALSE) {
   lns <- sub("^\\s*#'\\s?", "", strsplit(text, "\n", fixed = TRUE)[[1L]])
   cleaned <- trimws(paste(lns, collapse = "\n"))
   cleaned <- trimws(
-    sub("^@(title|description|returns?|param\\s+\\S+)(?:\\s+|$)", "", cleaned)
+    sub("^@(title|description|returns?|param\\s+\\S+)(\\s+|$)", "", cleaned)
   )
   if (!nzchar(cleaned) || grepl("(^|\\n)\\s*@[A-Za-z]+", cleaned)) {
     return(NULL)
@@ -1417,6 +1410,10 @@ has_accidental_tag <- function(lines) {
   length(lines) > 0L && any(grepl("^#'\\s*@[A-Za-z]", lines))
 }
 
+has_inline_r_code <- function(text) {
+  is.character(text) && length(text) == 1L && grepl("`r[[:space:]]+[^`]+`", text)
+}
+
 normalize_ws <- function(text) {
   paras <- strsplit(trimws(text), "\n\\s*\n")[[1L]]
   paras <- trimws(gsub("\\s+", " ", paras))
@@ -1436,14 +1433,5 @@ normalize_arg_results <- function(x) {
     x
   } else {
     list()
-  }
-}
-
-get_fn_source <- function(fn_obj) {
-  srcref <- attr(fn_obj, "srcref")
-  if (!is.null(srcref)) {
-    paste(as.character(srcref, useSource = TRUE), collapse = "\n")
-  } else {
-    paste(deparse(fn_obj, width.cutoff = 80L), collapse = "\n")
   }
 }

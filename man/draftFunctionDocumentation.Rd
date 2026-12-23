@@ -22,14 +22,13 @@ draftFunctionDocumentation(
 \arguments{
 \item{chat}{An \code{ellmer::Chat} object provided by the user.}
 
-\item{pkgPath}{Path to the root of the R package. Defaults to \code{"."}.}
+\item{pkgPath}{Path to the root of the R package.}
 
-\item{functions}{Optional character vector of exported function names to
-process. If \code{NULL} (default), all exported functions in the package are
-processed.}
+\item{functions}{Names of exported functions to process, or \code{NULL} to
+process all exported functions in the package.}
 
-\item{sections}{Character vector of documentation sections to draft or edit.
-Any subset of \code{c("title", "description", "arguments", "return")}.}
+\item{sections}{Documentation sections to draft or edit: any subset of
+\code{c("title", "description", "arguments", "return")}.}
 }
 \value{
 Invisibly returns a named list keyed by \code{"file.R::function_name"},
@@ -59,9 +58,19 @@ Exported functions without an existing roxygen block are skipped with a
 warning.
 
 Missing sections are drafted, while existing sections are modified only to
-add missing important details or correct factual errors. Parameters already
-covered by \verb{@inheritParams}, \verb{@inherit}, or \verb{@inheritDotParams} are skipped
-on the inheriting function; when their origin can be identified in the same
-package, those shared \verb{@param} definitions are reviewed and updated at the
-origin instead. Existing \verb{@return} / \verb{@returns} tags are preserved as-is.
+add missing important details, correct factual errors, simplify heavy
+technical jargon, remove stated default values in arguments, or apply
+required formatting rules (such as logical argument phrasing). Existing
+\verb{@description}, \verb{@param}, and \verb{@return} / \verb{@returns} entries containing
+inline R markdown code (such as \code{`r reasonDoc()`}) are preserved
+untouched and bypassed during parsing so unexported documentation helpers do
+not trigger evaluation errors. Standalone default-value sentences and
+parenthetical defaults are stripped deterministically from \verb{@param} tags, and
+remaining default clauses or type jargon trigger a warning.
+
+Parameters already covered by \verb{@inheritParams}, \verb{@inherit}, or
+\verb{@inheritDotParams} are skipped on the inheriting function; when their origin
+can be identified in the same package, those shared \verb{@param} definitions are
+reviewed and updated at the origin instead. Existing \verb{@return} and \verb{@returns}
+tags are preserved as-is.
 }
